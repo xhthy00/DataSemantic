@@ -18,7 +18,7 @@ DataSemantic 基于 WrenAI Core SDK，将数据库表、字段、关联与业务
 | 关联画布 | 展示字段连接与关系基数，支持缩放、平移和关联条件编辑 |
 | 草稿与版本管理 | 工作空间搜索筛选、草稿修订检查、回收站、不可变版本发布与 ZIP 导出 |
 | 规划校验 | 调用真实 Wren SDK 校验模型、预览物理 SQL，并测试语义视图能否成功规划 |
-| 只读查询执行 | 可选接入 PostgreSQL、MySQL，限制查询类型、执行时间、返回行数与结果体积 |
+| 只读查询执行 | 在 Studio 可视化配置 PostgreSQL、MySQL 执行源并绑定发布版本，无需重启服务；限制查询类型、时间、行数与结果体积 |
 | 服务集成 | Bearer 鉴权、模型 SHA-256 校验、模型上下文接口、健康检查与 OpenAPI 协议 |
 | 进程隔离 | 规划、执行和元数据扫描使用独立子进程，支持并发限制与超时回收 |
 
@@ -42,7 +42,8 @@ flowchart LR
     Host[业务应用 / Agent 宿主] -->|语义 SQL + 模型版本| Plan[规划 API /plan]
     Model --> Plan
     Plan -->|物理 SQL| Gateway[宿主查询网关]
-    Gateway -->|可选执行| Execute[只读 API /execute]
+    Plan -->|已绑定模型 /query| Execute[只读执行 API]
+    Gateway -->|可选执行| Execute
     Gateway -->|自行执行| DB[(业务数据库)]
     Execute --> DB
 ```
@@ -154,7 +155,8 @@ uv run --locked python scripts/smoke_http.py
 | GET | `/internal/v1/bundles` | 获取模型版本、SHA-256 与数据库方言 |
 | GET | `/internal/v1/bundles/{bundle_id}/context` | 获取逻辑模型、字段及关联上下文 |
 | POST | `/internal/v1/plan` | 将语义 SQL 转换为物理 SQL |
-| POST | `/internal/v1/execute` | 在注册数据源上执行只读物理 SQL |
+| POST | `/internal/v1/query` | 使用 Studio 绑定并在服务端完成语义规划、只读执行 |
+| POST | `/internal/v1/execute` | 仅关闭 Studio 的兼容部署允许直接提交物理 SQL |
 | GET | `/internal/v1/openapi.json` | 获取 OpenAPI 协议 |
 
 以下示例在仓库根目录通过 `uv run --locked python` 运行。它读取本地 `.env`，获取演示模型的当前哈希，并发起一次规划请求：
@@ -193,7 +195,18 @@ with httpx.Client(
 
 正式接入时，宿主应固定经过审核的 `bundle_id + manifest_hash`。哈希不一致会返回 `409 MODEL_VERSION_MISMATCH`，需重新审核版本绑定。
 
-只读执行默认关闭。启用时需配置服务端数据源、数据库只读账号及密码环境变量，详见[执行物理 SQL](docs/guide.md#执行物理-sql)。
+### 在 Studio 配置执行源并绑定发布版本
+
+![MDL Studio 执行源管理](artifacts/execution-source-management.webp)
+
+1. 为业务库创建专用只读账号并限制可访问的视图。进入 Studio 的「执行源管理」，点击「新增执行源」，填写数据库类型、主机、端口、数据库、账号、密码和 TLS。可以先测试连接；保存前服务端会再次验证连接，成功后立即生效并持久化到 Studio 数据卷，无需编辑配置文件、设置密码环境变量或重启服务。Docker 容器访问宿主机数据库时请使用 `host.docker.internal`。
+2. 执行源密码使用 Studio 数据目录自动生成的密钥加密保存，接口和页面均不回显密码。请整体备份 `studio-data` 卷（包括 `studio.db` 与 `execution-sources.key`）；只恢复数据库而缺少原密钥时无法解密凭据。
+3. 进入「已发布版本 → 绑定执行源」，仅可选择同数据库类型的来源。保存时测试数据库连接；绑定持久化在 Studio SQLite 中，以发布版本 ID 和 `manifest_hash` 区分，重启后保留。发布新版本后需重新绑定。测试连接不会验证每张表的映射与权限。
+4. 执行源被已发布版本绑定时，只能修改名称或轮换密码；连接类型、地址、数据库、账号或 TLS 变更以及删除操作都必须先解除全部绑定，避免已有查询被静默重定向。名称/密码变更和绑定操作同样即时生效。
+5. 宿主调用 `GET /internal/v1/bundles` 获取模型，已绑定模型的记录附带 `binding_id`。`POST /internal/v1/query` 接收 `bundle_id`、`manifest_hash`、`binding_id`、`semantic_sql` 和可选 `max_rows`，由服务端完成语义规划并只读执行。查询只允许引用已发布的逻辑对象，不接收物理 SQL 或执行源 ID。切换、轮换绑定或解除绑定后旧请求返回 `409 BINDING_CHANGED`，客户端应重新选择模型。
+6. Studio 模式禁用旧的 `/execute`。升级前应将旧的物理 SQL 调用迁移到 `/query`；仅规划部署可继续使用 `/plan`。服务令牌面向可信宿主，不提供终端用户行级隔离。
+
+只读执行在 Studio 中配置并绑定后生效；未绑定模型仅可规划。数据库应以最小权限只读账号运行，详见[执行源与只读查询](docs/guide.md#执行源与只读查询)。
 
 ## 配置概览
 
@@ -207,7 +220,7 @@ with httpx.Client(
 | `WREN_STUDIO_ENABLED` | `false` | 启用 MDL Studio |
 | `WREN_STUDIO_PASSWORD` | 未设置 | Studio 独立管理密码，至少 12 字符 |
 | `WREN_STUDIO_DATA_DIR` | `.state/studio` | 本地 Studio 数据目录；Compose 中为 `/state/studio` |
-| `WREN_EXECUTION_SOURCES_PATH` | 未设置 | 执行数据源配置路径；未设置时关闭执行 |
+| `WREN_EXECUTION_SOURCES_PATH` | 未设置 | 仅关闭 Studio 的兼容部署使用；Studio 模式忽略此变量，执行源由 Studio 可视化管理 |
 | `WREN_EXECUTION_TIMEOUT_SECONDS` | `15` | 单次执行超时，单位为秒 |
 | `WREN_HTTP_PORT` | `8090` | Compose 映射的本机端口 |
 
@@ -215,7 +228,7 @@ with httpx.Client(
 
 ## 接入边界
 
-服务令牌代表受信任的宿主后端，宿主负责最终用户身份、工作空间与数据源授权，以及查询结果的行列权限。执行接口不会校验 MDL 或模型版本，服务令牌可访问全部已注册执行源。
+服务令牌代表受信任的宿主后端，宿主负责最终用户身份、工作空间与数据源授权，以及查询结果的行列权限。关闭 Studio 时，旧 /execute 接口不会校验 MDL 或模型版本，服务令牌可访问全部已注册执行源。
 
 规划与执行均限制为只读查询，并实施请求大小、并发与超时限制。数据库执行仍应使用最小权限只读账号；业务应用需在服务端保管令牌并落实用户权限。
 
@@ -223,7 +236,7 @@ with httpx.Client(
 
 ## 技术栈与目录
 
-后端使用 FastAPI、Pydantic Settings、SQLGlot 与 WrenAI Core SDK；前端使用 React 18、Ant Design 5、ProLayout 与 esbuild；Studio 使用 SQLite 持久化草稿、发布版本及管理会话。
+后端使用 FastAPI、Pydantic Settings、SQLGlot 与 WrenAI Core SDK；前端使用 React 18、Ant Design 5、ProLayout 与 esbuild；Studio 使用 SQLite 持久化草稿、发布版本、执行源、模型绑定及管理会话。
 
 当前项目版本为 `0.1.0`，锁定 `wrenai==0.17.1` 与底层 `wren-core-py==0.8.2`，完整依赖见 [`uv.lock`](uv.lock)。
 
@@ -233,7 +246,7 @@ DataSemantic/
 │   └── static/             # Studio 静态资源与前端构建产物
 ├── frontend/               # React 界面与构建脚本
 ├── models/                 # MDL 发布清单与演示模型
-├── config/                 # 执行数据源配置示例
+├── config/                 # 旧版非 Studio 数据源配置示例（Studio 模式不使用）
 ├── scripts/                # 环境初始化与 HTTP 冒烟验证
 ├── tests/                  # 后端测试与数据库集成测试
 ├── docs/                   # 使用与部署指南
@@ -267,5 +280,5 @@ npm run build
 
 - [使用与部署指南](docs/guide.md)：Studio 操作、数据源配置、模型发布、接口契约与错误处理。
 - [模型发布清单](models/registry.json)与[演示 MDL](models/education-demo-v1/mdl.json)：了解模型版本与文件结构。
-- [执行数据源配置示例](config/execution-sources.example.json)：配置 PostgreSQL 或 MySQL 只读执行。
+- [使用与部署指南](docs/guide.md#执行源与只读查询)：在 Studio 中配置执行源、绑定发布版本与调用 `/query`。
 - [WrenAI 上游项目](https://github.com/Canner/WrenAI)：本项目所使用的 SDK 来源。DataSemantic 的 HTTP 接口、Studio 与发布协议由本仓库实现。

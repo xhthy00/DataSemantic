@@ -1,0 +1,23 @@
+﻿{
+    "bundles":  [
+                    {
+                        "bundle_id":  "education-demo-v1",
+                        "manifest_hash":  "389f227d79b01ffe87fe8178e2825a562dca27f8a71292ca57c97975536ae56a",
+                        "dialect":  "postgres"
+                    },
+                    {
+                        "bundle_id":  "rd-v1",
+                        "manifest_hash":  "4b31099fd1eb30341bf12115244f93f22798b8e567b643654dae19fccbeff3bd",
+                        "dialect":  "postgres"
+                    },
+                    {
+                        "bundle_id":  "edu-v2",
+                        "manifest_hash":  "325d45a07aaca8761294121d37e8c8a829b6851a289a64535edbc23520cc3705",
+                        "dialect":  "postgres"
+                    }
+                ],
+    "health":  {
+                   "status":  "ready",
+                   "wrenai_version":  "0.17.1"
+               }
+}

@@ -49,11 +49,28 @@ def run(job: dict) -> dict:
                     ensure_read_query(physical, job["dialect"])
                     from sqlglot import parse_one
                     from sqlglot.optimizer.qualify import qualify
-                    tree = qualify(parse_one(physical, read=job["dialect"]), dialect=job["dialect"], validate_qualify_columns=False)
+
+                    tree = qualify(
+                        parse_one(physical, read=job["dialect"]),
+                        dialect=job["dialect"],
+                        validate_qualify_columns=False,
+                    )
                     output_columns[name] = tree.named_selects
                 return {"ok": True, "output_columns": output_columns}
             sql = job["sql"]
             ensure_read_query(sql, job["dialect"])
+            if job.get("bound"):
+                from sqlglot import exp, parse_one
+
+                tables = list(parse_one(sql, read=job["dialect"]).find_all(exp.Table))
+                if not tables or any(
+                    not isinstance(table.this, exp.Identifier)
+                    or table.db
+                    or table.catalog
+                    or table.name not in job["names"]
+                    for table in tables
+                ):
+                    raise ValueError("Expected a published logical object")
             physical_sql = engine.dry_plan(sql)
             ensure_read_query(physical_sql, job["dialect"])
             return {"ok": True, "physical_sql": physical_sql}

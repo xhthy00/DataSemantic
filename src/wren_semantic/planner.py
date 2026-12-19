@@ -45,7 +45,13 @@ class Planner:
         await asyncio.gather(*(self._stop(proc) for proc in tuple(self.processes)))
 
     async def run(
-        self, bundle: Bundle, sql: str | None, timeout: float, *, diagnostics: bool = False
+        self,
+        bundle: Bundle,
+        sql: str | None,
+        timeout: float,
+        *,
+        diagnostics: bool = False,
+        bound: bool = False,
     ) -> tuple[dict, int]:
         await self._acquire("PLANNER_BUSY", "All planning slots are occupied; retry later")
         process = None
@@ -68,6 +74,7 @@ class Planner:
                     "names": bundle.queryable_names,
                     "sql": sql,
                     "diagnostics": diagnostics,
+                    "bound": bound,
                 }
                 stdout, _ = await process.communicate(json.dumps(payload).encode())
             if process.returncode != 0:

@@ -123,6 +123,11 @@ class PlanRequest(BaseModel):
     semantic_sql: str = Field(min_length=1, max_length=50_000)
 
 
+class BoundQuery(PlanRequest):
+    binding_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    max_rows: int = Field(default=1000, ge=1, le=10_000, strict=True)
+
+
 class PlanResponse(BaseModel):
     request_id: str
     bundle_id: str
@@ -144,7 +149,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         executor = SQLExecutor(settings.max_concurrent_executions, settings.queue_timeout_seconds)
         app.state.executor = executor
         try:
-            app.state.execution_sources = ExecutionSources(settings.execution_sources_path)
             registry = Registry(settings.registry_path, settings.max_manifest_bytes)
             if settings.studio_enabled:
                 from .studio import restore_releases
@@ -152,11 +156,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
                 app.state.studio_store = StudioStore(settings.studio_data_dir)
                 restore_releases(app.state.studio_store, registry)
+                # Studio is the source of truth in Studio mode. The legacy
+                # execution-sources file is intentionally not read here.
+                app.state.execution_sources = ExecutionSources(store=app.state.studio_store)
+            else:
+                app.state.execution_sources = ExecutionSources(settings.execution_sources_path)
             for bundle in registry.bundles.values():
                 validated, _ = await planner.run(bundle, None, settings.startup_timeout_seconds)
-                from .semantic_catalog import semantic_issues
                 from .modeling import copy_manifest
-                issues = semantic_issues(copy_manifest(bundle), validated.get("output_columns", {}), require_outputs=True)
+                from .semantic_catalog import semantic_issues
+
+                issues = semantic_issues(
+                    copy_manifest(bundle), validated.get("output_columns", {}), require_outputs=True
+                )
                 if issues:
                     raise ValueError(f"Invalid published semantic outputs: {issues}")
                 # SDK output schema is validated once, never discovered with
@@ -200,6 +212,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.exception_handler(ServiceError)
     async def handle_service_error(request: Request, exc: ServiceError):
         extra = {"sdk_code": exc.sdk_code} if exc.sdk_code else {}
+        if stage := getattr(request.state, "query_stage", None):
+            if stage == "execution" and exc.code == "INVALID_SQL":
+                stage = "validation"
+            extra["stage"] = stage
         if getattr(exc, "issues", None):
             extra["issues"] = exc.issues
         return error_response(exc.code, exc.message, exc.status, request.state.request_id, **extra)
@@ -243,7 +259,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @router.get("/bundles", tags=["models"])
     async def list_bundles():
-        return {"bundles": [bundle.summary() for bundle in app.state.registry.bundles.values()]}
+        rows = []
+        connections = app.state.execution_sources.connections
+        for bundle in app.state.registry.bundles.values():
+            summary = bundle.summary()
+            if settings.studio_enabled:
+                binding = app.state.studio_store.binding(bundle.entry)
+                if binding:
+                    db = connections.get(binding["source_id"])
+                    if db and db.dialect == bundle.entry.dialect:
+                        summary["binding_id"] = binding["binding_id"]
+            rows.append(summary)
+        return {"bundles": rows}
 
     @router.get("/bundles/{bundle_id}/context", tags=["models"])
     async def context(bundle_id: str):
@@ -252,16 +279,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @router.get("/bundles/{bundle_id}/semantic-catalog", tags=["models"])
     async def semantic_catalog(bundle_id: str, objects: str = ""):
-        from .semantic_catalog import catalog_from_manifest
         from .modeling import copy_manifest
+        from .semantic_catalog import catalog_from_manifest
 
         bundle = app.state.registry.get(bundle_id)
         requested = {name.strip() for name in objects.split(",") if name.strip()}
         if requested - set(bundle.queryable_names):
             raise ServiceError("UNKNOWN_OBJECT", "Unknown logical object", 422)
-        catalog = catalog_from_manifest(copy_manifest(bundle), {
-            "bundle_id": bundle.entry.bundle_id, "manifest_hash": bundle.entry.manifest_hash,
-        })
+        catalog = catalog_from_manifest(
+            copy_manifest(bundle),
+            {
+                "bundle_id": bundle.entry.bundle_id,
+                "manifest_hash": bundle.entry.manifest_hash,
+            },
+        )
         if requested:
             # Details remain a valid catalog, including identity lookup closure.
             sources = {s.object: s for s in catalog.sources}
@@ -294,8 +325,50 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             wrenai_version=version("wrenai"),
         )
 
+    @router.post("/query", tags=["execution"])
+    async def bound_query(body: BoundQuery, request: Request):
+        bundle = app.state.registry.get(body.bundle_id)
+        if body.manifest_hash != bundle.entry.manifest_hash:
+            raise ServiceError("MODEL_VERSION_MISMATCH", "Published model hash does not match", 409)
+
+        def current_source():
+            binding = (
+                app.state.studio_store.binding(bundle.entry) if settings.studio_enabled else None
+            )
+            if not binding or binding["binding_id"] != body.binding_id:
+                raise ServiceError("BINDING_CHANGED", "Refresh the model binding", 409)
+            db = app.state.execution_sources.get(binding["source_id"])
+            if db.dialect != bundle.entry.dialect:
+                raise ServiceError("DIALECT_MISMATCH", "Execution dialect mismatch", 409)
+            return db
+
+        current_source()
+        request.state.query_stage = "planning"
+        planned, plan_ms = await app.state.planner.run(
+            bundle, body.semantic_sql, settings.plan_timeout_seconds, bound=True
+        )
+        request.state.query_stage = "execution"
+        result, duration_ms = await app.state.executor.execute(
+            current_source(),
+            planned["physical_sql"],
+            body.max_rows,
+            settings.execution_timeout_seconds,
+            settings.execution_max_result_bytes,
+        )
+        current_source()
+        return {
+            **bundle.summary(),
+            "binding_id": body.binding_id,
+            "request_id": request.state.request_id,
+            "plan_ms": plan_ms,
+            "duration_ms": duration_ms,
+            **result,
+        }
+
     @router.post("/execute", response_model=ExecuteResponse, tags=["execution"])
     async def execute(body: ExecuteRequest, request: Request):
+        if settings.studio_enabled:
+            raise ServiceError("USE_BOUND_QUERY", "Use /internal/v1/query", 403)
         connection = app.state.execution_sources.get(body.source_id)
         result, duration_ms = await app.state.executor.execute(
             connection,

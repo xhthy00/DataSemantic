@@ -1,0 +1,38 @@
+﻿{
+    "wrenai_version":  "0.17.1",
+    "studio_sources":  0,
+    "ready":  "ready",
+    "studio_drafts":  2,
+    "verified_at":  "2026-12-18T18:28:26.6426930+08:00",
+    "legacy_execute_status":  403,
+    "bundles":  [
+                    {
+                        "bundle_id":  "education-demo-v1",
+                        "manifest_hash":  "389f227d79b01ffe87fe8178e2825a562dca27f8a71292ca57c97975536ae56a",
+                        "dialect":  "postgres"
+                    },
+                    {
+                        "bundle_id":  "rd-v1",
+                        "manifest_hash":  "4b31099fd1eb30341bf12115244f93f22798b8e567b643654dae19fccbeff3bd",
+                        "dialect":  "postgres"
+                    },
+                    {
+                        "bundle_id":  "edu-v2",
+                        "manifest_hash":  "325d45a07aaca8761294121d37e8c8a829b6851a289a64535edbc23520cc3705",
+                        "dialect":  "postgres"
+                    }
+                ],
+    "unbound_query_status":  409,
+    "bundle_hashes_preserved":  true,
+    "db_integrity":  "ok",
+    "drafts_rows_identical_to_backup":  true,
+    "releases_rows_identical_to_backup":  true,
+    "image_after":  "sha256:9e6c6831a6c7c377926dda3485254093c606f95c943656c46aa70fb25b64b0be",
+    "backup_path":  "D:\\develop\\backups\\DataSemantic\\deploy-backups\\20261218-180831",
+    "studio_sources_endpoint":  "http://127.0.0.1:8090/studio/",
+    "studio_bundles":  [
+                           "education-demo-v1",
+                           "rd-v1",
+                           "edu-v2"
+                       ]
+}

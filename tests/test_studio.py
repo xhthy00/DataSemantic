@@ -505,7 +505,9 @@ def test_retired_draft_migration_is_idempotent_and_preserves_publications(tmp_pa
     directory = tmp_path / "migration"
     store = StudioStore(directory)
     manifest = json.loads(
-        (Path(__file__).resolve().parents[1] / "models/education-demo-v1/mdl.json").read_text()
+        (Path(__file__).resolve().parents[1] / "models/education-demo-v1/mdl.json").read_text(
+            encoding="utf-8"
+        )
     )
     manifest["models"][0]["properties"]["analysisContract"] = {"schemaVersion": 99}
     manifest["models"][0]["properties"]["custom"] = "keep"

@@ -13,7 +13,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
 from .automodel import build_manifest, parse_ddl
 from .database_scan import (
@@ -24,6 +24,7 @@ from .database_scan import (
     ScanSnapshots,
 )
 from .errors import ServiceError
+from .execution import ExecutionSourceCreate, ExecutionSourceTest, ExecutionSourceUpdate
 from .modeling import (
     authoring_bundle,
     copy_manifest,
@@ -37,6 +38,13 @@ from .studio_store import StudioStore
 
 COOKIE = "wren_studio_session"
 ASSETS = Path(__file__).parent / "static"
+
+
+class SourceBinding(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    manifest_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+    source_id: str | None = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
+    expected: str | None = Field(pattern=r"^[a-f0-9]{32}$")
 
 
 class LoginRequest(BaseModel):
@@ -125,6 +133,7 @@ def restore_releases(store: StudioStore, registry):
 def mount_studio(app: FastAPI, settings) -> None:
     attempts = {}
     publication_lock = asyncio.Lock()
+    execution_lock = asyncio.Lock()
     snapshots = ScanSnapshots()
     app.state.database_scanner = DatabaseScanner(2)
 
@@ -147,6 +156,31 @@ def mount_studio(app: FastAPI, settings) -> None:
                 raise ServiceError("CSRF_DENIED", "管理会话已失效，请刷新页面。", 403)
         return value
 
+    def source_connection(body, existing_password=None):
+        entered = (
+            body.password.get_secret_value() if getattr(body, "password", None) is not None else ""
+        )
+        password = entered or existing_password
+        if not password:
+            raise ServiceError("SOURCE_PASSWORD_REQUIRED", "请输入数据库密码。", 422)
+        return body.connection(password), password
+
+    def stored_connection(row):
+        try:
+            return DatabaseConnection(
+                dialect=row["dialect"],
+                host=row["host"],
+                port=row["port"],
+                database=row["database"],
+                user=row["user"],
+                password=row["password"],
+                tls=row["tls"],
+            )
+        except ValidationError:
+            raise ServiceError(
+                "SOURCE_CREDENTIALS_UNREADABLE", "执行源连接参数已损坏，请重新创建执行源。", 503
+            ) from None
+
     @app.get("/", include_in_schema=False)
     async def home():
         return RedirectResponse("/studio/")
@@ -159,7 +193,7 @@ def mount_studio(app: FastAPI, settings) -> None:
     async def studio_page(request: Request):
         html = (
             (ASSETS / "index.html")
-            .read_text()
+            .read_text(encoding="utf-8")
             .replace("__STUDIO_NONCE__", request.state.studio_nonce)
         )
         return HTMLResponse(html)
@@ -336,6 +370,71 @@ def mount_studio(app: FastAPI, settings) -> None:
         scan_id = snapshots.put(identity["csrf"], body.dialect, preview)
         return {**preview, "scan_id": scan_id, "expires_in_seconds": snapshots.ttl}
 
+    @router.get("/execution-sources")
+    async def execution_sources():
+        return {"sources": store().execution_sources()}
+
+    @router.post("/execution-sources/test")
+    async def test_execution_source(body: ExecutionSourceTest):
+        async with execution_lock:
+            existing = None
+            if body.source_id is not None:
+                existing = store().get_execution_source(body.source_id, include_password=True)
+                if existing is None:
+                    raise ServiceError("SOURCE_NOT_FOUND", "执行源不存在或已被删除。", 404)
+            connection, _ = source_connection(body, existing["password"] if existing else None)
+            return await app.state.database_scanner.inspect("test", connection)
+
+    @router.post("/execution-sources", status_code=201)
+    async def create_execution_source(body: ExecutionSourceCreate):
+        async with execution_lock:
+            if store().execution_source_name_taken(body.name):
+                raise ServiceError("SOURCE_NAME_EXISTS", "执行源名称已存在，请使用其他名称。", 409)
+            connection, password = source_connection(body)
+            await app.state.database_scanner.inspect("test", connection)
+            return {"source": store().create_execution_source(body.fields(), password)}
+
+    @router.put("/execution-sources/{source_id}")
+    async def update_execution_source(source_id: str, body: ExecutionSourceUpdate):
+        async with execution_lock:
+            existing = store().get_execution_source(source_id, include_password=True)
+            if existing is None:
+                raise ServiceError("SOURCE_NOT_FOUND", "执行源不存在或已被删除。", 404)
+            if store().execution_source_name_taken(body.name, exclude_source_id=source_id):
+                raise ServiceError("SOURCE_NAME_EXISTS", "执行源名称已存在，请使用其他名称。", 409)
+            identity = ("dialect", "host", "port", "database", "user", "tls")
+            bound = store().source_binding_ids(source_id)
+            if bound and any(getattr(body, field) != existing[field] for field in identity):
+                raise ServiceError(
+                    "SOURCE_IN_USE",
+                    "执行源已被已发布版本绑定，仅可修改名称或密码；连接参数需先解除全部绑定。",
+                    409,
+                )
+            connection, password = source_connection(body, existing["password"])
+            await app.state.database_scanner.inspect("test", connection)
+            updated = store().update_execution_source(
+                source_id,
+                body.fields(),
+                password
+                if body.password is not None and body.password.get_secret_value()
+                else None,
+            )
+            return {"source": updated}
+
+    @router.delete("/execution-sources/{source_id}")
+    async def delete_execution_source(source_id: str):
+        async with execution_lock:
+            return store().delete_execution_source(source_id)
+
+    @router.post("/execution-sources/{source_id}/test")
+    async def test_saved_execution_source(source_id: str):
+        async with execution_lock:
+            existing = store().get_execution_source(source_id, include_password=True)
+            if existing is None:
+                raise ServiceError("SOURCE_NOT_FOUND", "执行源不存在或已被删除。", 404)
+            result = await app.state.database_scanner.inspect("test", stored_connection(existing))
+            return {"source_id": source_id, **result}
+
     def source_preview(body, identity):
         if body.scan_id:
             return snapshots.get(body.scan_id, identity["csrf"], body.dialect)
@@ -417,14 +516,33 @@ def mount_studio(app: FastAPI, settings) -> None:
             app.state.registry.register(bundle)
         return {**bundle.summary(), "draft_id": draft_id, "revision": draft["revision"]}
 
+    @router.put("/bundles/{bundle_id}/execution")
+    async def bind_source(bundle_id: str, body: SourceBinding):
+        async with execution_lock:
+            entry = app.state.registry.get(bundle_id).entry
+            if entry.manifest_hash != body.manifest_hash:
+                raise ServiceError("MODEL_VERSION_MISMATCH", "发布版本已变更。", 409)
+            if body.source_id is not None:
+                connection = app.state.execution_sources.get(body.source_id)
+                if connection.dialect != entry.dialect:
+                    raise ServiceError("DIALECT_MISMATCH", "执行源与模型的数据库类型不一致。", 422)
+                await app.state.database_scanner.inspect("test", connection)
+            store().bind_source(entry, body.source_id, body.expected)
+            return {"binding": store().binding(entry)}
+
     @router.get("/bundles")
     async def bundles():
         release_info = {row["bundle_id"]: row for row in store().releases()}
+        connections = app.state.execution_sources.connections
         return {
             "bundles": [
                 {
                     **bundle.summary(),
                     "models_count": len(bundle.queryable_names),
+                    "binding": store().binding(bundle.entry),
+                    "available_sources": [
+                        key for key, db in connections.items() if db.dialect == bundle.entry.dialect
+                    ],
                     "created_at": release_info.get(bundle.entry.bundle_id, {}).get("created_at"),
                     "source": "studio" if bundle.entry.bundle_id in release_info else "registry",
                     "draft_id": release_info.get(bundle.entry.bundle_id, {}).get("draft_id"),

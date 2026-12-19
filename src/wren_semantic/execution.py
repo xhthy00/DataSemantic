@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 
 from .database_scan import DatabaseConnection
 from .errors import ServiceError
@@ -32,9 +32,92 @@ class SourceFile(BaseModel):
     sources: list[SourceProfile] = Field(min_length=1, max_length=100)
 
 
+class ExecutionConnectionInput(BaseModel):
+    """Connection settings entered by a Studio administrator.
+
+    Passwords live in separate request-only fields and are never part of a
+    response. ``hide_input_in_errors`` prevents validation errors from echoing
+    either the password or other request secrets.
+    """
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    dialect: Literal["postgres", "mysql"]
+    host: str = Field(min_length=1, max_length=253)
+    port: int = Field(ge=1, le=65535, strict=True)
+    database: str = Field(min_length=1, max_length=128)
+    user: str = Field(min_length=1, max_length=128)
+    tls: Literal["disable", "require", "verify-full"] = "require"
+
+    @field_validator("host", "database", "user")
+    @classmethod
+    def clean_text(cls, value):
+        cleaned = value.strip()
+        if not cleaned or any(ord(character) < 32 for character in cleaned):
+            raise ValueError("Expected non-empty text without control characters")
+        return cleaned
+
+    def connection(self, password: str) -> DatabaseConnection:
+        try:
+            return DatabaseConnection(
+                dialect=self.dialect,
+                host=self.host,
+                port=self.port,
+                database=self.database,
+                user=self.user,
+                password=password,
+                tls=self.tls,
+            )
+        except ValidationError:
+            raise ServiceError(
+                "INVALID_SOURCE",
+                "执行源连接参数无效，请检查主机、端口、数据库、用户名及 TLS 设置。",
+                422,
+            ) from None
+
+    def fields(self) -> dict:
+        return self.model_dump(exclude={"password", "source_id"})
+
+
+class ExecutionSourceInput(ExecutionConnectionInput):
+    name: str = Field(min_length=1, max_length=80)
+
+    @field_validator("name")
+    @classmethod
+    def clean_name(cls, value):
+        cleaned = value.strip()
+        if not cleaned or any(ord(character) < 32 for character in cleaned):
+            raise ValueError("Expected non-empty text without control characters")
+        return cleaned
+
+
+class ExecutionSourceCreate(ExecutionSourceInput):
+    password: SecretStr = Field(min_length=1, max_length=1024)
+
+
+class ExecutionSourceUpdate(ExecutionSourceInput):
+    # Omit this field (or send an empty value) to keep the stored password.
+    password: SecretStr | None = Field(default=None, max_length=1024)
+
+
+class ExecutionSourceTest(ExecutionConnectionInput):
+    password: SecretStr | None = Field(default=None, max_length=1024)
+    # Allows testing edited connection settings with the stored password or
+    # without exposing that password to the browser.
+    source_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
+
+
 class ExecutionSources:
-    def __init__(self, path: Path | None):
-        self.connections: dict[str, DatabaseConnection] = {}
+    """Read execution connections from Studio storage or a legacy file.
+
+    In Studio mode the SQLite store is authoritative and the file setting is
+    deliberately ignored. The file adapter remains only for planner-only
+    deployments that keep Studio disabled.
+    """
+
+    def __init__(self, path: Path | None = None, *, store=None):
+        self.store = store
+        self._file_connections: dict[str, DatabaseConnection] = {}
         if path is None:
             return
         try:
@@ -43,9 +126,9 @@ class ExecutionSources:
             profiles = SourceFile.model_validate_json(path.read_bytes())
             for profile in profiles.sources:
                 password = os.environ.get(profile.password_env)
-                if not password or profile.source_id in self.connections:
+                if not password or profile.source_id in self._file_connections:
                     raise ValueError
-                self.connections[profile.source_id] = DatabaseConnection.model_validate(
+                self._file_connections[profile.source_id] = DatabaseConnection.model_validate(
                     {
                         **profile.model_dump(exclude={"source_id", "password_env"}),
                         "password": password,
@@ -57,14 +140,32 @@ class ExecutionSources:
                 "Invalid execution sources configuration or missing password env"
             ) from None
 
+    @property
+    def connections(self) -> dict[str, DatabaseConnection]:
+        if self.store is None:
+            return self._file_connections
+        return {
+            row["source_id"]: DatabaseConnection(
+                dialect=row["dialect"],
+                host=row["host"],
+                port=row["port"],
+                database=row["database"],
+                user=row["user"],
+                password=row["password"],
+                tls=row["tls"],
+            )
+            for row in self.store.execution_sources(include_passwords=True)
+        }
+
     def get(self, source_id: str) -> DatabaseConnection:
-        if not self.connections:
+        connections = self.connections
+        if not connections:
             raise ServiceError(
                 "EXECUTION_DISABLED", "SQL execution sources are not configured", 503
             )
-        if source_id not in self.connections:
+        if source_id not in connections:
             raise ServiceError("SOURCE_NOT_FOUND", "Execution source is not registered", 404)
-        return self.connections[source_id]
+        return connections[source_id]
 
 
 class ExecuteRequest(BaseModel):
@@ -117,6 +218,21 @@ def validate_physical_sql(sql: str, dialect: str) -> str:
                 raise ValueError
             if isinstance(node, exp.Dot) and isinstance(node.expression, exp.Func):
                 raise ValueError
+            # SQLGlot models logical connectors as Func. Exempt only the operator
+            # nodes; tree.walk() must still validate all nested calls on both sides.
+            if isinstance(node, (exp.And, exp.Or, exp.Corr)):
+                continue
+            if isinstance(node, exp.RegexpLike):
+                # Allow only a short fixed pattern, never one derived from rows.
+                pattern = node.expression
+                if not (
+                    isinstance(pattern, exp.Literal)
+                    and pattern.is_string
+                    and len(pattern.this) <= 256
+                    and not node.args.get("flag")
+                ):
+                    raise ValueError
+                continue
             if isinstance(node, exp.Func):
                 name = node.name if isinstance(node, exp.Anonymous) else node.sql_name()
                 if name.upper() not in SAFE_FUNCTIONS:

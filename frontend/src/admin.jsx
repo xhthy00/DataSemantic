@@ -1,5 +1,6 @@
 import { WorkspaceList } from "./workspace.jsx";
 import { AutoModelWizard } from "./automodel.jsx";
+import { ExecutionSources } from "./execution-sources.jsx";
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
@@ -159,6 +160,7 @@ function AdminFrame({
   renderId,
   request,
   onGenerated,
+  onToast,
 }) {
   useStatus(state);
   const [autoModelOpen, setAutoModelOpen] = useState(false);
@@ -166,21 +168,29 @@ function AdminFrame({
     () => window.matchMedia("(max-width:991px)").matches,
   );
   const d = state.draft;
-  const editing = d && !["workspace", "releases", "guide"].includes(state.tab);
+  const editing =
+    d &&
+    !["workspace", "releases", "execution-sources", "guide"].includes(
+      state.tab,
+    );
   const title =
     state.tab === "workspace"
       ? "模型工作空间"
       : state.tab === "releases"
         ? "已发布版本"
-        : state.tab === "guide"
-          ? "创建指南"
-          : d?.name || "建模工作台";
+        : state.tab === "execution-sources"
+          ? "执行源管理"
+          : state.tab === "guide"
+            ? "创建指南"
+            : d?.name || "建模工作台";
   const pathname =
     state.tab === "releases"
       ? "/releases"
-      : state.tab === "guide"
-        ? "/guide"
-        : "/modeling";
+      : state.tab === "execution-sources"
+        ? "/sources"
+        : state.tab === "guide"
+          ? "/guide"
+          : "/modeling";
   const routes = [
     {
       path: "/modeling",
@@ -193,6 +203,12 @@ function AdminFrame({
       name: "已发布版本",
       icon: <UploadOutlined aria-hidden="true" />,
       action: "releases",
+    },
+    {
+      path: "/sources",
+      name: "执行源管理",
+      icon: <DatabaseOutlined aria-hidden="true" />,
+      action: "execution-sources",
     },
     {
       path: "/guide",
@@ -385,9 +401,11 @@ function AdminFrame({
                 ? "集中管理 MDL 模型，维护业务口径与发布版本。"
                 : state.tab === "releases"
                   ? "管理固定版本与模型发布物，为宿主服务提供稳定的语义绑定。"
-                  : state.tab === "guide"
-                    ? "从物理数据到业务语义，逐步完成模型创建与发布。"
-                    : "创建模型草稿，开始定义业务实体与指标口径。"
+                  : state.tab === "execution-sources"
+                    ? "可视化管理只读数据库执行源，安全绑定已发布语义模型。"
+                    : state.tab === "guide"
+                      ? "从物理数据到业务语义，逐步完成模型创建与发布。"
+                      : "创建模型草稿，开始定义业务实体与指标口径。"
           }
           breadcrumbRender={editing ? false : undefined}
           breadcrumb={{
@@ -474,6 +492,13 @@ function AdminFrame({
         >
           {state.tab === "workspace" ? (
             <WorkspaceList state={state} onAction={onAction} />
+          ) : state.tab === "execution-sources" ? (
+            <ExecutionSources
+              state={state}
+              request={request}
+              onReload={() => onAction("refresh-execution-sources")}
+              onNotify={onToast}
+            />
           ) : editing ? (
             <Tabs
               className="admin-editor-tabs"

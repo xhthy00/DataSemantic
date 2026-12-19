@@ -40,6 +40,7 @@ const state = {
   drafts: [],
   trash: [],
   bundles: [],
+  sources: [],
   templates: [],
   draft: null,
   tab: "workspace",
@@ -251,16 +252,18 @@ function setDraft(draft) {
   render();
 }
 async function refresh() {
-  const [drafts, bundles, templates, trash] = await Promise.all([
+  const [drafts, bundles, templates, trash, sources] = await Promise.all([
     api("/drafts"),
     api("/bundles"),
     api("/templates"),
     api("/drafts?deleted=true"),
+    api("/execution-sources"),
   ]);
   state.trash = trash.drafts;
   state.drafts = drafts.drafts;
   state.bundles = bundles.bundles;
   state.templates = templates.templates;
+  state.sources = sources.sources;
 }
 async function saveDraft() {
   applyRaw();
@@ -352,7 +355,11 @@ function validation() {
 function render() {
   if (!state.csrf) return renderLogin();
   const d = state.draft;
-  const editing = d && !["workspace", "guide", "releases"].includes(state.tab);
+  const editing =
+    d &&
+    !["workspace", "guide", "releases", "execution-sources"].includes(
+      state.tab,
+    );
   const error = state.error
     ? `<div id="page-error" class="dialog-error" role="alert" tabindex="-1">${escape(errorText(state.error))}${state.error.code === "DRAFT_CONFLICT" && editing ? `<p>当前修改仍在页面中。请先导出备份，再重新加载服务器草稿。</p>${btn("export", "导出当前 MDL", "download")}${btn("reload-draft", "重新加载服务器草稿", null)}` : ""}</div>`
     : "";
@@ -367,6 +374,7 @@ function render() {
     onReady: bindEditor,
     onAction: dispatchAction,
     request: api,
+    onToast: toast,
     onGenerated: (result) => {
       state.drafts = [result.draft, ...state.drafts];
       setDraft(result.draft);
@@ -385,6 +393,7 @@ function content() {
   if (state.tab === "workspace") return "";
   if (state.tab === "guide") return guide();
   if (state.tab === "releases") return releases();
+  if (state.tab === "execution-sources") return "";
   if (!state.draft)
     return empty(
       "创建你的第一个 MDL 模型",
@@ -454,8 +463,56 @@ function guide() {
       "",
     )}</div><section class="panel"><div class="panel-head"><h2>推荐创建流程</h2></div><div class="panel-body"><ol class="guide-list"><li><strong>新建草稿：</strong>选择学情分析示例或空白模型，填写名称与目标数据库方言。</li><li><strong>添加逻辑模型：</strong>指定物理表的 catalog / schema / table；也可使用只读 <code>refSql</code> 定义数据来源。</li><li><strong>添加字段：</strong>填写逻辑名、类型及说明。不同名物理列填入表达式；计算字段填写 SQL 表达式并启用计算。</li><li><strong>建立关联：</strong>选择两个模型、关联基数和连接条件，再添加导航字段，并用它定义计算字段，例如 <code>school_name = school.name</code>。关联条件示例：<code>student_subject_score.school_id = schools.id</code>。</li><li><strong>保存并校验：</strong>通过结构检查与真实 Wren SDK 规划。点击校验问题可查看对应的 JSON。</li><li><strong>SQL 预览：</strong>用逻辑字段编写标准业务查询，查看展开后的物理 SQL；实际数据对账由宿主查询网关完成。</li><li><strong>发布版本：</strong>填写唯一版本 ID，如 <code>education-v2</code>。发布后可下载包含 MDL 与 registry 的 ZIP，或直接在当前服务中使用该版本。</li></ol><p class="info-strip">示例物理表仅用于演示映射。正式使用时请替换为真实数据结构，并核对业务口径。发布不会修改或创建业务数据库中的表。</p></div></section></div>`;
 }
+function executionDialog(id) {
+  const bundle = state.bundles.find((b) => b.bundle_id === id);
+  const current = bundle.binding?.source_id;
+  const available = state.sources.filter((source) =>
+    bundle.available_sources.includes(source.source_id),
+  );
+  const choices = [
+    ["", "不绑定，仅规划"],
+    ...available.map((source) => [
+      source.source_id,
+      `${source.name} · ${source.host}:${source.port}/${source.database}`,
+    ]),
+  ];
+  const currentLabel = current
+    ? `${state.sources.find((source) => source.source_id === current)?.name || current}${bundle.available_sources.includes(current) ? "" : "（不可用）"}`
+    : "未绑定";
+  const hint = available.length
+    ? "仅列出同类型的执行源。保存前将测试连接。切换或解除绑定会使旧客户端授权失效。"
+    : "暂无匹配的执行源。请先到「执行源管理」新增并测试同类型的只读数据库连接，无需重启服务。";
+  openDialog(
+    "绑定执行源",
+    `<p>${escape(id)} · ${escape(bundle.dialect)} · ${escape(bundle.manifest_hash.slice(0, 12))}</p>
+    <p>当前执行源：${escape(currentLabel)}</p>
+    ${select("execution-source", "只读执行源", choices, current || "")}
+    <p class="hint">${hint}</p>`,
+    "保存绑定",
+    async (form) => {
+      const selected = form.get("execution-source") || null;
+      if (selected !== (current || null)) {
+        await api(`/bundles/${encodeURIComponent(id)}/execution`, "PUT", {
+          manifest_hash: bundle.manifest_hash,
+          source_id: selected,
+          expected: bundle.binding?.binding_id ?? null,
+        });
+        await refresh();
+      }
+      $("#modal").close();
+      render();
+      toast(selected ? "已绑定执行源。" : "当前版本仅可规划。");
+    },
+  );
+}
+function sourceName(sourceId) {
+  return (
+    state.sources.find((source) => source.source_id === sourceId)?.name ||
+    sourceId
+  );
+}
 function releases() {
-  return `<div class="stack"><div class="page-heading"><div><h1>已发布版本</h1><p>每个版本固定 MDL 内容与 SHA-256，可供宿主服务绑定。</p></div>${btn("refresh-releases", "刷新", null)}</div><section class="panel"><div class="table-wrap"><table><thead><tr><th>发布物</th><th>数据库 / 模型</th><th>来源 / 时间</th><th>操作</th></tr></thead><tbody>${state.bundles.map((b) => `<tr><td><div class="release-id">${escape(b.bundle_id)}</div><div class="release-hash">${escape(b.manifest_hash)}</div></td><td>${escape(b.dialect)} · ${b.models_count}</td><td>${b.source === "studio" ? "Studio 发布" : "预置模型"}<div class="small muted">${date(b.created_at)}</div></td><td><div class="row"><a class="button mini" href="/studio/api/bundles/${encodeURIComponent(b.bundle_id)}/download">${icon("download")}下载 ZIP</a>${btn("clone-bundle", "创建草稿", null, "mini", `data-id="${escape(b.bundle_id)}"`)}</div></td></tr>`).join("")}</tbody></table></div></section></div>`;
+  return `<div class="stack"><div class="page-heading"><div><h1>已发布版本</h1><p>每个版本固定 MDL 内容与 SHA-256，可绑定 Studio 管理的只读执行源。</p></div>${btn("refresh-releases", "刷新", null)}</div><section class="panel"><div class="table-wrap"><table><thead><tr><th>发布物</th><th>数据库 / 模型</th><th>来源 / 时间</th><th>执行源</th><th>操作</th></tr></thead><tbody>${state.bundles.map((b) => `<tr><td><div class="release-id">${escape(b.bundle_id)}</div><div class="release-hash">${escape(b.manifest_hash)}</div></td><td>${escape(b.dialect)} · ${b.models_count}</td><td>${b.source === "studio" ? "Studio 发布" : "预置模型"}<div class="small muted">${date(b.created_at)}</div></td><td>${b.binding ? escape(sourceName(b.binding.source_id)) + (b.available_sources.includes(b.binding.source_id) ? "" : "（不可用）") : "仅规划"}<div>${btn("bind-source", b.binding ? "管理绑定" : "绑定执行源", null, "mini", `data-id="${escape(b.bundle_id)}"`)}</div></td><td><div class="row"><a class="button mini" href="/studio/api/bundles/${encodeURIComponent(b.bundle_id)}/download">${icon("download")}下载 ZIP</a>${btn("clone-bundle", "创建草稿", null, "mini", `data-id="${escape(b.bundle_id)}"`)}</div></td></tr>`).join("")}</tbody></table></div></section></div>`;
 }
 let graphCleanup;
 function bindEditor() {
@@ -1137,7 +1194,14 @@ async function initialDraft() {
   const id = new URLSearchParams(location.hash.slice(1)).get("draft");
   if (id && state.drafts.some((d) => d.id === id))
     setDraft(await api(`/drafts/${encodeURIComponent(id)}`));
-  else {
+  else if (["#sources", "#releases", "#guide"].includes(location.hash)) {
+    state.tab =
+      { "#sources": "execution-sources", "#releases": "releases" }[
+        location.hash
+      ] || "guide";
+    state.mobile = false;
+    render();
+  } else {
     state.tab = "workspace";
     history.replaceState(null, "", "#workspace");
     render();
@@ -1161,6 +1225,9 @@ async function dispatchAction(action, data = {}) {
       "import",
       "clone-bundle",
       "logout",
+      "releases",
+      "execution-sources",
+      "guide",
     ].includes(action)
   ) {
     if (!(await mayLeave())) return;
@@ -1181,6 +1248,17 @@ async function dispatchAction(action, data = {}) {
       state.error = null;
       render();
       toast("列表已更新。");
+    } else if (action === "execution-sources") {
+      await refresh();
+      state.tab = "execution-sources";
+      state.error = null;
+      state.mobile = false;
+      history.replaceState(null, "", "#sources");
+      render();
+    } else if (action === "refresh-execution-sources") {
+      await refresh();
+      state.error = null;
+      render();
     } else if (action === "draft-metadata") {
       metadataDialog(findDraft(data.id));
     } else if (action === "draft-update") {
@@ -1210,9 +1288,17 @@ async function dispatchAction(action, data = {}) {
       render();
     } else if (action === "logout") {
       await api("/logout", "POST", {});
-      Object.assign(state, { csrf: "", draft: null, dirty: false, raw: null });
+      Object.assign(state, {
+        csrf: "",
+        draft: null,
+        dirty: false,
+        raw: null,
+        sources: [],
+      });
       history.replaceState(null, "", location.pathname);
       renderLogin();
+    } else if (action === "bind-source") {
+      executionDialog(el.dataset.id);
     } else if (action === "clone-bundle") {
       const manifest = await api(
         `/bundles/${encodeURIComponent(el.dataset.id)}/manifest`,
@@ -1222,6 +1308,7 @@ async function dispatchAction(action, data = {}) {
       applyRaw();
       state.tab = action;
       state.mobile = false;
+      history.replaceState(null, "", `#${action}`);
       render();
     } else if (action === "refresh-releases") {
       await refresh();

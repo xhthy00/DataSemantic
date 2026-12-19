@@ -4,16 +4,15 @@
 
 WrenAI Core SDK 的独立 HTTP 规划与只读查询服务。当前锁定 `wrenai==0.17.1`，底层引擎绑定为 `wren-core-py==0.8.2`，完整依赖见 `uv.lock`。
 
-服务加载服务器预先发布的 MDL，将语义 SQL 转换为物理 SQL。规划 API 不执行业务查询，不需要业务库凭据、LLM Key 或向量库；可选的执行 API 使用服务端配置的只读账号执行物理 SQL。Studio 可使用管理员临时提供的只读连接扫描数据库元数据，辅助创建 MDL。
+服务加载服务器预先发布的 MDL，将语义 SQL 转换为物理 SQL。规划 API 不执行业务查询，不需要业务库凭据、LLM Key 或向量库；只读执行 API 使用 Studio 可视化管理的执行源，由发布版本绑定的只读账号执行查询。Studio 也可使用管理员临时提供的只读连接扫描数据库元数据，辅助创建 MDL。
 
 ```text
-Deep Agents → 宿主教育指标服务 → DataSemantic /plan
-                                      ↓ 物理 SQL
-                             宿主查询网关 → DataSemantic /execute → 数据库
-                                          （或宿主自行执行）
+Deep Agents → 宿主应用 → DataSemantic /plan（仅规划）
+                         └→ DataSemantic /query（已绑定发布版本的可视化执行源）→ 数据库
+            宿主查询网关 → 通过 /plan 获取物理 SQL → 自行执行或可选 /query
 ```
 
-宿主负责认证最终用户、工作空间及数据源授权、指标口径、实体绑定、执行授权与结果权限。服务令牌代表受信任的宿主后端，不代表最终用户的数据权限。不要把令牌或物理 SQL 接口直接开放给浏览器或模型。
+宿主负责认证最终用户、工作空间及数据源授权、指标口径、模型选择、执行授权与结果权限。服务令牌代表受信任的宿主后端，不代表最终用户的数据权限。不要把令牌或内部查询接口直接开放给浏览器或模型。
 
 ## Docker 启动
 
@@ -68,7 +67,7 @@ WREN_STUDIO_PASSWORD=替换为独立管理密码
 WREN_STUDIO_DATA_DIR=.state/studio
 ```
 
-本地启动方式与上方相同；打开 [MDL Studio](http://127.0.0.1:8090/studio/) 后使用管理密码登录。Compose 方式修改 `.env` 后运行 `docker compose up -d --build --wait`，草稿与发布版本保存在 `studio-data` 命名卷中。HTTPS 部署设置 `WREN_STUDIO_COOKIE_SECURE=true`，反向代理需正确转发请求协议与 Host，保持管理请求同源。
+本地启动方式与上方相同；打开 [MDL Studio](http://127.0.0.1:8090/studio/) 后使用管理密码登录。Compose 方式修改 `.env` 后运行 `docker compose up -d --build --wait`，草稿、发布版本、执行源、凭据密钥及模型绑定保存在 `studio-data` 命名卷中。HTTPS 部署设置 `WREN_STUDIO_COOKIE_SECURE=true`，反向代理需正确转发请求协议与 Host，保持管理请求同源。
 
 ### 前端开发与构建
 
@@ -156,7 +155,7 @@ Docker 部署时，连接本机数据库使用 **`host.docker.internal` + 数据
 
 服务仅支持 V2 语义配置。旧草稿中的 `properties.analysisContract` 会在 Studio 存储初始化时自动清理（含回收站），有变化的草稿会递增 revision；导入和保存时也会清理该属性。已发布版本的原始内容及哈希保持不变，旧分析契约不再解析或提供读取接口。HTTP 路径中的 `/internal/v1` 仍是服务 API 版本号，与语义配置版本无关。
 
-Studio 使用独立密码、HttpOnly/SameSite Cookie 和同源 CSRF 校验；浏览器不接触服务令牌。管理会话可读取物理映射，应只向模型管理员开放。管理 API 位于 `/studio/api`，服务端规划 API 继续使用 Bearer 认证。草稿和发布内容存储在 SQLite 中；请持久化并备份 Studio 数据目录，删除该目录或 Compose 卷会丢失其中的数据。
+Studio 使用独立密码、HttpOnly/SameSite Cookie 和同源 CSRF 校验；浏览器不接触服务令牌。管理会话可读取物理映射和配置执行源，应只向模型管理员开放。管理 API 位于 `/studio/api`，服务端规划与查询 API 继续使用 Bearer 认证。草稿、发布内容、执行源及绑定存储在 SQLite 中；请持久化并整卷备份 `studio-data`。删除该卷会丢失其中的数据；只备份数据库而缺少 `execution-sources.key` 时无法解密已有执行源密码。
 
 ## HTTP 接口
 
@@ -169,7 +168,8 @@ Studio 使用独立密码、HttpOnly/SameSite Cookie 和同源 CSRF 校验；浏
 | `GET /internal/v1/bundles` | 发布物 ID、SHA-256、数据库方言 |
 | `GET /internal/v1/bundles/{bundle_id}/context` | 逻辑模型、字段、描述与关联上下文 |
 | `POST /internal/v1/plan` | 语义 SQL → 物理 SQL |
-| `POST /internal/v1/execute` | 在服务端注册的数据源上执行只读物理 SQL |
+| `POST /internal/v1/query` | 以已绑定执行源完成已发布模型的语义规划与只读执行 |
+| `POST /internal/v1/execute` | 仅关闭 Studio 的兼容部署可用；Studio 模式禁用 |
 | `GET /internal/v1/openapi.json` | 带 Bearer 安全声明的 OpenAPI 协议 |
 
 单次规划请求：
@@ -223,65 +223,40 @@ with httpx.Client(
     )
     response.raise_for_status()
     physical_sql = response.json()["physical_sql"]
-    # 将 physical_sql 交回宿主查询网关：落实最终用户权限后，调用 /execute 或自行执行。
+    # 将 physical_sql 交回宿主查询网关：落实最终用户权限后，可自行执行。
 ```
 
 宿主必须固定批准的 `bundle_id + manifest_hash`。版本不匹配时先重新审核绑定，不要自动接受新哈希并重试查询。
 
-## 执行物理 SQL
+## 执行源与只读查询
 
-`POST /internal/v1/execute` 支持 PostgreSQL、MySQL。默认未配置数据源时返回 `503 EXECUTION_DISABLED`。执行不需要 LLM，也不会重新调用 Wren 规划；宿主可以把 `/plan` 返回的 `physical_sql` 交给该接口。
+启用 Studio 后，执行源由 Studio 可视化管理并保存在 SQLite 数据卷中。新增、测试、编辑、轮换密码、删除以及绑定发布版本都立即生效，不需要编辑配置文件、设置密码环境变量或重启服务。Studio 模式不读取旧版 `WREN_EXECUTION_SOURCES_PATH`。
 
-### 配置数据源
+### 可视化配置与管理
 
-复制 `config/execution-sources.example.json` 为 `config/execution-sources.json`，修改连接地址、端口、数据库、只读用户名与 TLS。配置结构如下：
+1. 使用只读数据库账号并限制可访问的 Schema / 视图。登录 Studio，进入「执行源管理」，点击「新增执行源」。
+2. 填写执行源名称、数据库类型（PostgreSQL / MySQL）、主机、端口、数据库、用户名、密码及 TLS 模式。主机只填域名或 IP，不含协议、端口或路径；Docker 容器访问宿主机数据库使用 `host.docker.internal`。`tls` 支持 `require`（加密）、`verify-full`（校验证书及主机名）和 `disable`（仅本地或可信网络）。
+3. 可在弹窗内点击「测试连接」验证候选参数。无论是否手动测试，点击保存时服务端都会先测试连接，通过后才写入；连接失败不会新增或覆盖保存。列表中的「测试」使用服务端已保存的凭据重新验证连通性，不会把密码返回浏览器。
+4. 执行源保存在 `studio-data` 卷的 SQLite 中。密码使用该目录自动生成的 `execution-sources.key` 以 Fernet 认证加密后存储，列表与接口只返回连接元数据及 `has_password`，不会返回密码或密文。请将 `studio.db` 与 `execution-sources.key` 一起备份；仅恢复数据库而缺少原密钥时无法解密密码，需要重新录入。
+5. 可修改名称或轮换密码，密码留空表示保持原值。执行源一旦被已发布版本绑定，只能修改名称或密码；修改数据库类型、主机、端口、数据库、用户名或 TLS，以及删除执行源，都必须先在「已发布版本」解除全部绑定，避免已有查询被静默重定向到另一个数据库。
+6. 数据库查询使用只读事务和最小权限账号；测试连接只验证登录及元数据可见性，不验证每张物理表的映射、权限或业务口径。
 
-```json
-{
-  "sources": [
-    {
-      "source_id": "education-pg",
-      "dialect": "postgres",
-      "host": "127.0.0.1",
-      "port": 5432,
-      "database": "education",
-      "user": "analytics_reader",
-      "password_env": "EDUCATION_DB_PASSWORD",
-      "tls": "require"
-    }
-  ]
-}
-```
+### 绑定发布版本与调用 /query
 
-MySQL 将 `dialect` 改为 `mysql`，使用相应端口（通常为 3306）及数据库账号。可注册多个不同 `source_id`。`tls` 支持 `disable`、`require`（加密）和 `verify-full`（验证 CA 与主机名）。PostgreSQL 查询默认搜索路径为 `pg_catalog, public`；其他物理 Schema 请在 SQL 中显式指定。
+进入 Studio 的「已发布版本 → 绑定执行源」，仅可选择同数据库类型的来源，也可以解除绑定或换绑。绑定保存在 Studio SQLite 中，以 `bundle_id + manifest_hash + source_id` 及随机 `binding_id` 标识；服务重启后保留，发布新版本后需要重新绑定。测试连接通过才会保存绑定。
 
-在本地 `.env` 中设置以下变量，数据库密码使用自己的值：
-
-```dotenv
-WREN_EXECUTION_SOURCES_PATH=config/execution-sources.json
-EDUCATION_DB_PASSWORD=替换为只读数据库密码
-```
-
-按原有 `uvicorn --env-file .env` 方式重启服务。密码变量由 `password_env` 指向，仅在启动时从进程环境读取；请求不能传数据库连接、密码或自选配置文件。数据源配置错误、重复 ID 或密码变量缺失会阻止服务启动。修改配置后需重启；健康检查只验证规划就绪，不探测执行数据库连接。
-
-Docker 使用附带的 `compose.execution.example.yaml` 叠加配置，先创建上面的 JSON 并在 `.env` 中设置 `EDUCATION_DB_PASSWORD`：
-
-```bash
-docker compose -f compose.yaml -f compose.execution.example.yaml up -d --build --wait
-```
-
-该配置将 JSON 只读挂载至 `/config/execution-sources.json`，并显式注入密码环境变量。多数据源时请为每个 `password_env` 在 Compose `environment` 中补充对应变量。Docker 访问宿主机数据库请用 `host.docker.internal`。
-
-### 请求与结果
+`GET /internal/v1/bundles` 为已绑定的发布版本附加 `binding_id`，不返回执行源 ID、地址或密码。宿主调用：
 
 ```http
-POST /internal/v1/execute
+POST /internal/v1/query
 Authorization: Bearer <WREN_SERVICE_TOKEN>
 Content-Type: application/json
 
 {
-  "source_id": "education-pg",
-  "physical_sql": "SELECT school_id, AVG(score) AS average_score FROM edu_analysis.v_student_subject_score GROUP BY school_id",
+  "bundle_id": "education-demo-v1",
+  "manifest_hash": "<bundles 接口返回的 SHA-256>",
+  "binding_id": "<bundles 接口返回的绑定能力 ID>",
+  "semantic_sql": "SELECT AVG(valid_score) AS average_score FROM student_subject_score",
   "max_rows": 1000
 }
 ```
@@ -289,23 +264,30 @@ Content-Type: application/json
 ```json
 {
   "request_id": "关联请求 ID",
-  "source_id": "education-pg",
+  "bundle_id": "education-demo-v1",
+  "manifest_hash": "发布版本 SHA-256",
   "dialect": "postgres",
-  "columns": ["school_id", "average_score"],
-  "rows": [["school_1", "75.5000"]],
+  "binding_id": "32 位绑定能力 ID",
+  "columns": ["average_score"],
+  "rows": [[75.5]],
   "row_count": 1,
   "truncated": false,
+  "plan_ms": 180,
   "duration_ms": 120
 }
 ```
 
-示例仅演示契约，表与结果取决于实际数据库。`columns` 与每行数组按位置对应，保留同名结果列；空结果保留列名。Decimal、超出 JavaScript 安全整数范围的整数转成字符串，日期时间用 ISO 字符串，二进制用 Base64，NaN/Infinity 用字符串表示。
+`/query` 先用绑定模型对应的不可变 MDL 校验并规划语义 SQL，再在同一执行源上只读执行。语义 SQL 只允许引用该发布版本声明的逻辑模型或语义视图，不允许物理 schema 表、表函数、写入、锁定、多语句或未列入允许清单的函数；不接收物理 SQL、执行源 ID 或凭据。规划前、执行前和执行后都会核对当前绑定，换绑、解除绑定或版本哈希不匹配返回 `409 BINDING_CHANGED` / `MODEL_VERSION_MISMATCH`，客户端应刷新模型并重新选择。
 
-`max_rows` 默认为 1000，范围为 1～10000。达到行数或结果字节上限时返回 `truncated: true`，`row_count` 是实际返回行数，不是总行数；单行或列元数据超过字节预算时返回 `422 RESULT_TOO_LARGE`，请缩小字段或查询范围。
+`max_rows` 默认为 1000，范围为 1～10000。达到行数或结果字节上限时返回 `truncated: true`，`row_count` 是实际返回行数；单行或列元数据超过预算时返回 `422 RESULT_TOO_LARGE`。`columns` 与每行数组按位置对应，保留同名结果列；空结果保留列名。Decimal、超出 JavaScript 安全整数范围的整数转成字符串，日期时间用 ISO 字符串，二进制用 Base64，NaN/Infinity 用字符串表示。
 
-执行仅接受单条只读查询，支持常见聚合、CTE、窗口函数；拒绝写入、锁定、多语句、会话变量、查询提示、带 Schema 的函数及未列入允许清单的函数。执行前移除注释并重新生成 SQL，避免 MySQL 可执行注释绕过检查。数据库使用只读事务，结果通过流式游标读取，每次执行在独立子进程中完成，超时或取消时终止并回收子进程与连接；数据库侧也设置语句期限。
+执行仍使用只读事务、独立子进程、允许清单函数检查及 SQL 重写（去除可执行注释），并受执行超时、并发槽位、行数及结果字节限制。服务令牌仍是受信任宿主凭证，不提供终端用户行级隔离；宿主须落实最终用户的数据权限，不能以 SQL 检查替代数据库最小权限和函数权限。
 
-执行接口是受信任后端的底层工具，不检查 MDL、发布物哈希或模型字段范围。宿主须维护用户→数据源→模型版本的授权绑定、检查物理 SQL 的行列权限，并为每个数据源配置最小权限只读账号。服务 Bearer token 可访问所有已注册执行源，不代表最终用户身份。SQL 检查不能替代数据库权限和函数执行权限。
+Studio 模式禁用旧 `/execute`（返回 `403 USE_BOUND_QUERY`），仅规划模型可继续调用 `/plan`。未绑定任何执行源的模型不能调用 `/query`。
+
+### 旧版非 Studio 兼容部署
+
+只有明确关闭 Studio（`WREN_STUDIO_ENABLED=false`）的旧部署才保留 `WREN_EXECUTION_SOURCES_PATH` 文件适配器和 `/internal/v1/execute`。该旧接口直接执行物理 SQL，不校验 MDL、发布物哈希或模型字段范围；它不是 Studio 执行源的注册方式，Studio 模式会忽略该环境变量。新部署和本指南的主要接入方式均为 Studio 可视化执行源 + `/query`。
 
 ## 模型发布
 
@@ -354,7 +336,7 @@ python3 -c "import hashlib,pathlib; print(hashlib.sha256(pathlib.Path('models/ed
 | `WREN_QUEUE_TIMEOUT_SECONDS` | 5 | 槽位占满时排队等待的上限，超时才返回 503 |
 | `WREN_MAX_REQUEST_BYTES` | 65536 | 请求体上限，包含分块传输 |
 | `WREN_MAX_MANIFEST_BYTES` | 4194304 | 本地 Settings 可设置的单个模型大小上限 |
-| `WREN_EXECUTION_SOURCES_PATH` | 未设置 | 执行数据源 JSON 路径；未设置时关闭执行 |
+| `WREN_EXECUTION_SOURCES_PATH` | 未设置 | 仅关闭 Studio 的旧部署可用；Studio 模式忽略，执行源在可视化管理中配置 |
 | `WREN_EXECUTION_TIMEOUT_SECONDS` | 15 | 单次执行总期限，含启动、连接、读取结果 |
 | `WREN_MAX_CONCURRENT_EXECUTIONS` | 3 | 每个 API worker 的执行槽位 |
 | `WREN_EXECUTION_MAX_RESULT_BYTES` | 4194304 | 单次执行结果字节预算，最大 16 MiB |
@@ -366,16 +348,18 @@ python3 -c "import hashlib,pathlib; print(hashlib.sha256(pathlib.Path('models/ed
 |---|---|---|
 | 401 | `UNAUTHORIZED` | 修正服务身份 |
 | 404 | `BUNDLE_NOT_FOUND` | 检查发布与授权绑定 |
-| 409 | `MODEL_VERSION_MISMATCH` | 检查版本，重新审核绑定 |
+| 409 | `MODEL_VERSION_MISMATCH`、`BINDING_CHANGED` | 检查版本与当前绑定；刷新模型，重新审核后绑定 |
 | 413 | `REQUEST_TOO_LARGE` | 缩小请求 |
 | 422 | `INVALID_REQUEST`、`INVALID_SQL`、`PLANNING_FAILED` | 修正需求/模型/SQL；规划错误可附安全的 SDK 错误码 |
 | 503 | `PLANNER_BUSY` | 无排队槽位，按 `Retry-After` 退避 |
 | 504 | `PLANNING_TIMEOUT` | 工作进程已终止，检查查询复杂度或服务资源 |
 | 403 | `DB_PERMISSION_DENIED` | 检查数据库只读账号权限 |
-| 404 | `SOURCE_NOT_FOUND` | 检查服务端注册的数据源 ID |
+| 404 | `SOURCE_NOT_FOUND` | 执行源已被删除或不存在 |
 | 422 | `QUERY_FAILED`、`RESULT_TOO_LARGE` | 修正 SQL 或缩小结果范围 |
 | 502 | `DB_AUTH_FAILED`、`DB_EXECUTION_FAILED`、`EXECUTION_FAILED` | 检查数据库配置、连通性与工作进程 |
-| 503 | `EXECUTION_DISABLED`、`EXECUTOR_BUSY` | 配置数据源或稍后重试 |
+| 409 | `SOURCE_IN_USE`、`SOURCE_NAME_EXISTS` | 先解除执行源绑定或更换名称 |
+| 422 | `INVALID_SOURCE`、`SOURCE_PASSWORD_REQUIRED`、`DIALECT_MISMATCH` | 修正执行源连接信息、密码或数据库类型 |
+| 503 | `EXECUTION_DISABLED`、`EXECUTOR_BUSY`、`SOURCE_CREDENTIALS_UNREADABLE` | 稍后重试，或恢复 Studio 数据卷及凭据密钥 |
 | 504 | `EXECUTION_TIMEOUT` | 缩小查询范围或检查数据库负载 |
 | 500 | `WORKER_FAILED` | 定位运行环境与原生进程故障 |
 

@@ -1,3 +1,6 @@
+# LEGACY ONLY: this file-based registration is for deployments with Studio disabled.
+# With Studio enabled, manage execution sources in Studio's 「执行源管理」 UI;
+# Studio ignores WREN_EXECUTION_SOURCES_PATH and this override is not needed.
 # Copy this file and change the paths and password environment variable as needed.
 # docker compose -f compose.yaml -f compose.execution.example.yaml up -d --build --wait
 services:

@@ -43,6 +43,46 @@ def json_value(value):
     raise ServiceError("RESULT_TYPE_UNSUPPORTED", "Query returned an unsupported data type", 422)
 
 
+def _inline_filtered_ctes(sql: str) -> str:
+    """Let PostgreSQL push outer equality filters through reused analytic CTEs."""
+    from collections import Counter
+
+    from sqlglot import exp, parse_one
+
+    tree = parse_one(sql, read="postgres")
+    where = tree.args.get("where")
+    if not where:
+        return sql
+    condition = where.this
+    terms = condition.flatten() if isinstance(condition, exp.And) else (condition,)
+    if not any(
+        isinstance(term, exp.EQ)
+        and isinstance(term.this, exp.Column)
+        and isinstance(term.expression, exp.Literal)
+        for term in terms
+    ):
+        return sql
+    refs = Counter(table.name for table in tree.find_all(exp.Table) if not table.db)
+    changed = 0
+    for block in tree.find_all(exp.With):
+        if block.args.get("recursive"):
+            continue
+        for cte in block.expressions:
+            if (
+                1 < refs[cte.alias] <= 3
+                and cte.args.get("materialized") is None
+                and isinstance(cte.this, exp.Select)
+                and not cte.this.args.get("limit")
+            ):
+                cte.set("materialized", False)
+                changed += 1
+                if changed > 3:  # Avoid multiplying large planning trees.
+                    return sql
+    if not changed:
+        return sql
+    return validate_physical_sql(tree.sql(dialect="postgres"), "postgres")
+
+
 def execute(job):
     body = job["connection"]
     sql = validate_physical_sql(job["sql"], body["dialect"])
@@ -56,6 +96,10 @@ def execute(job):
             # references may still be explicitly schema-qualified by Wren.
             with db.cursor() as setup:
                 setup.execute("SET LOCAL search_path TO pg_catalog, public")
+            # NOT MATERIALIZED is supported from PostgreSQL 12. Never rewrite
+            # unfiltered queries, recursive blocks or explicit materialization hints.
+            if db.info.server_version >= 120000 and "WITH " in sql:
+                sql = _inline_filtered_ctes(sql)
             cursor = db.cursor(name="datasemantic_result", row_factory=tuple_row)
         else:
             from pymysql.cursors import SSCursor

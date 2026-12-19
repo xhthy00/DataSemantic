@@ -1,0 +1,3 @@
+# Registry manifest hashes are validated over raw bytes (see src/wren_semantic/registry.py).
+# Always check these files out with LF so the hash survives Windows/CRLF conversion.
+models/** text eol=lf

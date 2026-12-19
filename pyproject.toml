@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Versioned, authenticated HTTP planning service for WrenAI Core"
 requires-python = ">=3.11,<3.14"
 dependencies = [
+    "cryptography>=44,<51",
     "fastapi>=0.115,<1",
     "psycopg[binary]>=3.2,<4",
     "pydantic-settings>=2.6,<3",

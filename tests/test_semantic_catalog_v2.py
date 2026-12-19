@@ -9,7 +9,7 @@ from wren_semantic.worker import run
 
 def manifest():
     root = Path(__file__).resolve().parents[1]
-    m = json.loads((root / "models/education-demo-v1/mdl.json").read_text())
+    m = json.loads((root / "models/education-demo-v1/mdl.json").read_text(encoding="utf-8"))
     obj = m["models"][0]
     obj.setdefault("properties", {})["semanticModel"] = {
         "schema_version": 2,
