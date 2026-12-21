@@ -169,7 +169,7 @@ Studio 使用独立密码、HttpOnly/SameSite Cookie 和同源 CSRF 校验；浏
 | `GET /internal/v1/bundles/{bundle_id}/context` | 逻辑模型、字段、描述与关联上下文 |
 | `POST /internal/v1/plan` | 语义 SQL → 物理 SQL |
 | `POST /internal/v1/query` | 以已绑定执行源完成已发布模型的语义规划与只读执行 |
-| `POST /internal/v1/execute` | 仅关闭 Studio 的兼容部署可用；Studio 模式禁用 |
+| `POST /internal/v1/execute` | 直接提交物理 SQL；关闭 Studio 或开启 `WREN_LEGACY_EXECUTE_ENABLED` 时可用 |
 | `GET /internal/v1/openapi.json` | 带 Bearer 安全声明的 OpenAPI 协议 |
 
 单次规划请求：
@@ -283,11 +283,15 @@ Content-Type: application/json
 
 执行仍使用只读事务、独立子进程、允许清单函数检查及 SQL 重写（去除可执行注释），并受执行超时、并发槽位、行数及结果字节限制。服务令牌仍是受信任宿主凭证，不提供终端用户行级隔离；宿主须落实最终用户的数据权限，不能以 SQL 检查替代数据库最小权限和函数权限。
 
-Studio 模式禁用旧 `/execute`（返回 `403 USE_BOUND_QUERY`），仅规划模型可继续调用 `/plan`。未绑定任何执行源的模型不能调用 `/query`。
+Studio 模式默认禁用旧 `/execute`（返回 `403 USE_BOUND_QUERY`），仅规划模型可继续调用 `/plan`。未绑定任何执行源的模型不能调用 `/query`。
 
-### 旧版非 Studio 兼容部署
+### 旧接口兼容开关与旧版非 Studio 部署
 
-只有明确关闭 Studio（`WREN_STUDIO_ENABLED=false`）的旧部署才保留 `WREN_EXECUTION_SOURCES_PATH` 文件适配器和 `/internal/v1/execute`。该旧接口直接执行物理 SQL，不校验 MDL、发布物哈希或模型字段范围；它不是 Studio 执行源的注册方式，Studio 模式会忽略该环境变量。新部署和本指南的主要接入方式均为 Studio 可视化执行源 + `/query`。
+对于暂时无法迁移到 `/query` 的老项目，可在 Studio 模式下设置 `WREN_LEGACY_EXECUTE_ENABLED=true` 恢复 `/internal/v1/execute`。恢复后保持原有请求/响应契约（`source_id` + `physical_sql`，可选 `max_rows`）：先按 `source_id` 从 Studio 管理的执行源查找（使用加密保存的凭据），找不到时再回退到 `WREN_EXECUTION_SOURCES_PATH` 指向的旧文件执行源。旧文件只服务这个兼容接口，不会出现在 Studio「执行源管理」列表或 `/query` 的可用绑定中；两边存在相同 `source_id` 时以 Studio 执行源为准。旧接口仍走只读 SQL 校验、只读事务、超时、并发、行数与结果字节限制。
+
+兼容开关默认关闭；开启后，持有服务令牌的调用方可以按 `source_id` 直接执行物理 SQL，不校验 MDL、发布物哈希、绑定关系或模型字段范围，因此在安全边界上等同于关闭 Studio 的旧部署。该开关不影响 `/query` 的绑定与版本校验，建议只在迁移期临时开启，并限制服务令牌的持有范围；新接入仍应使用 Studio 可视化执行源 + `/query`。
+
+关闭 Studio（`WREN_STUDIO_ENABLED=false`）的旧部署无需开关，继续使用 `WREN_EXECUTION_SOURCES_PATH` 文件适配器和 `/internal/v1/execute`，行为不变。
 
 ## 模型发布
 
@@ -336,7 +340,8 @@ python3 -c "import hashlib,pathlib; print(hashlib.sha256(pathlib.Path('models/ed
 | `WREN_QUEUE_TIMEOUT_SECONDS` | 5 | 槽位占满时排队等待的上限，超时才返回 503 |
 | `WREN_MAX_REQUEST_BYTES` | 65536 | 请求体上限，包含分块传输 |
 | `WREN_MAX_MANIFEST_BYTES` | 4194304 | 本地 Settings 可设置的单个模型大小上限 |
-| `WREN_EXECUTION_SOURCES_PATH` | 未设置 | 仅关闭 Studio 的旧部署可用；Studio 模式忽略，执行源在可视化管理中配置 |
+| `WREN_LEGACY_EXECUTE_ENABLED` | false | Studio 模式下恢复旧 `/execute` 的兼容开关；开启后绕过绑定、版本与模型字段校验 |
+| `WREN_EXECUTION_SOURCES_PATH` | 未设置 | 旧版文件执行源；关闭 Studio 时使用；Studio 模式仅在开启兼容开关时作为 `/execute` 的回退源 |
 | `WREN_EXECUTION_TIMEOUT_SECONDS` | 15 | 单次执行总期限，含启动、连接、读取结果 |
 | `WREN_MAX_CONCURRENT_EXECUTIONS` | 3 | 每个 API worker 的执行槽位 |
 | `WREN_EXECUTION_MAX_RESULT_BYTES` | 4194304 | 单次执行结果字节预算，最大 16 MiB |
@@ -354,6 +359,7 @@ python3 -c "import hashlib,pathlib; print(hashlib.sha256(pathlib.Path('models/ed
 | 503 | `PLANNER_BUSY` | 无排队槽位，按 `Retry-After` 退避 |
 | 504 | `PLANNING_TIMEOUT` | 工作进程已终止，检查查询复杂度或服务资源 |
 | 403 | `DB_PERMISSION_DENIED` | 检查数据库只读账号权限 |
+| 403 | `USE_BOUND_QUERY` | Studio 模式默认禁用旧 `/execute`；迁移到 `/query`，或按需开启 `WREN_LEGACY_EXECUTE_ENABLED` |
 | 404 | `SOURCE_NOT_FOUND` | 执行源已被删除或不存在 |
 | 422 | `QUERY_FAILED`、`RESULT_TOO_LARGE` | 修正 SQL 或缩小结果范围 |
 | 502 | `DB_AUTH_FAILED`、`DB_EXECUTION_FAILED`、`EXECUTION_FAILED` | 检查数据库配置、连通性与工作进程 |

@@ -156,11 +156,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
                 app.state.studio_store = StudioStore(settings.studio_data_dir)
                 restore_releases(app.state.studio_store, registry)
-                # Studio is the source of truth in Studio mode. The legacy
-                # execution-sources file is intentionally not read here.
+                # Studio is the source of truth in Studio mode. Legacy file
+                # sources are only loaded for the opt-in /execute compatibility
+                # path and never participate in Studio listing or bindings.
                 app.state.execution_sources = ExecutionSources(store=app.state.studio_store)
+                app.state.legacy_execution_sources = (
+                    ExecutionSources(settings.execution_sources_path)
+                    if settings.legacy_execute_enabled
+                    and settings.execution_sources_path is not None
+                    else None
+                )
             else:
                 app.state.execution_sources = ExecutionSources(settings.execution_sources_path)
+                app.state.legacy_execution_sources = None
             for bundle in registry.bundles.values():
                 validated, _ = await planner.run(bundle, None, settings.startup_timeout_seconds)
                 from .modeling import copy_manifest
@@ -367,9 +375,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @router.post("/execute", response_model=ExecuteResponse, tags=["execution"])
     async def execute(body: ExecuteRequest, request: Request):
-        if settings.studio_enabled:
+        if settings.studio_enabled and not settings.legacy_execute_enabled:
             raise ServiceError("USE_BOUND_QUERY", "Use /internal/v1/query", 403)
-        connection = app.state.execution_sources.get(body.source_id)
+        if settings.studio_enabled:
+            # Compatibility mode: prefer Studio-managed sources by source_id,
+            # then fall back to the legacy execution-sources file. This keeps
+            # old physical-SQL callers working without weakening /query.
+            try:
+                connection = app.state.execution_sources.get(body.source_id)
+            except ServiceError as error:
+                legacy = app.state.legacy_execution_sources
+                if legacy is None or error.code not in {"SOURCE_NOT_FOUND", "EXECUTION_DISABLED"}:
+                    raise
+                connection = legacy.get(body.source_id)
+        else:
+            connection = app.state.execution_sources.get(body.source_id)
         result, duration_ms = await app.state.executor.execute(
             connection,
             body.physical_sql,

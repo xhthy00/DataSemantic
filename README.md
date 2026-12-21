@@ -156,7 +156,7 @@ uv run --locked python scripts/smoke_http.py
 | GET | `/internal/v1/bundles/{bundle_id}/context` | 获取逻辑模型、字段及关联上下文 |
 | POST | `/internal/v1/plan` | 将语义 SQL 转换为物理 SQL |
 | POST | `/internal/v1/query` | 使用 Studio 绑定并在服务端完成语义规划、只读执行 |
-| POST | `/internal/v1/execute` | 仅关闭 Studio 的兼容部署允许直接提交物理 SQL |
+| POST | `/internal/v1/execute` | 直接提交物理 SQL；Studio 模式默认禁用，可用兼容开关恢复 |
 | GET | `/internal/v1/openapi.json` | 获取 OpenAPI 协议 |
 
 以下示例在仓库根目录通过 `uv run --locked python` 运行。它读取本地 `.env`，获取演示模型的当前哈希，并发起一次规划请求：
@@ -204,7 +204,7 @@ with httpx.Client(
 3. 进入「已发布版本 → 绑定执行源」，仅可选择同数据库类型的来源。保存时测试数据库连接；绑定持久化在 Studio SQLite 中，以发布版本 ID 和 `manifest_hash` 区分，重启后保留。发布新版本后需重新绑定。测试连接不会验证每张表的映射与权限。
 4. 执行源被已发布版本绑定时，只能修改名称或轮换密码；连接类型、地址、数据库、账号或 TLS 变更以及删除操作都必须先解除全部绑定，避免已有查询被静默重定向。名称/密码变更和绑定操作同样即时生效。
 5. 宿主调用 `GET /internal/v1/bundles` 获取模型，已绑定模型的记录附带 `binding_id`。`POST /internal/v1/query` 接收 `bundle_id`、`manifest_hash`、`binding_id`、`semantic_sql` 和可选 `max_rows`，由服务端完成语义规划并只读执行。查询只允许引用已发布的逻辑对象，不接收物理 SQL 或执行源 ID。切换、轮换绑定或解除绑定后旧请求返回 `409 BINDING_CHANGED`，客户端应重新选择模型。
-6. Studio 模式禁用旧的 `/execute`。升级前应将旧的物理 SQL 调用迁移到 `/query`；仅规划部署可继续使用 `/plan`。服务令牌面向可信宿主，不提供终端用户行级隔离。
+6. Studio 模式默认禁用旧的 `/execute`，升级前建议将物理 SQL 调用迁移到 `/query`。如果老项目暂时无法改造，可设置 `WREN_LEGACY_EXECUTE_ENABLED=true` 恢复旧接口：它按 `source_id` 优先使用 Studio 执行源，也兼容配置了 `WREN_EXECUTION_SOURCES_PATH` 的旧文件执行源。该开关只影响 `/execute`，会让持有服务令牌的调用方绕过绑定、发布版本与模型字段范围校验，应仅在迁移期按需开启。仅规划部署可继续使用 `/plan`。服务令牌面向可信宿主，不提供终端用户行级隔离。
 
 只读执行在 Studio 中配置并绑定后生效；未绑定模型仅可规划。数据库应以最小权限只读账号运行，详见[执行源与只读查询](docs/guide.md#执行源与只读查询)。
 
@@ -220,7 +220,8 @@ with httpx.Client(
 | `WREN_STUDIO_ENABLED` | `false` | 启用 MDL Studio |
 | `WREN_STUDIO_PASSWORD` | 未设置 | Studio 独立管理密码，至少 12 字符 |
 | `WREN_STUDIO_DATA_DIR` | `.state/studio` | 本地 Studio 数据目录；Compose 中为 `/state/studio` |
-| `WREN_EXECUTION_SOURCES_PATH` | 未设置 | 仅关闭 Studio 的兼容部署使用；Studio 模式忽略此变量，执行源由 Studio 可视化管理 |
+| `WREN_EXECUTION_SOURCES_PATH` | 未设置 | 旧版文件执行源；关闭 Studio 时使用，Studio 模式仅在开启兼容开关时作为 `/execute` 的回退源 |
+| `WREN_LEGACY_EXECUTE_ENABLED` | `false` | 兼容开关：Studio 模式下仍允许旧 `/execute`（物理 SQL，绕过绑定/版本校验） |
 | `WREN_EXECUTION_TIMEOUT_SECONDS` | `15` | 单次执行超时，单位为秒 |
 | `WREN_HTTP_PORT` | `8090` | Compose 映射的本机端口 |
 
@@ -228,7 +229,7 @@ with httpx.Client(
 
 ## 接入边界
 
-服务令牌代表受信任的宿主后端，宿主负责最终用户身份、工作空间与数据源授权，以及查询结果的行列权限。关闭 Studio 时，旧 /execute 接口不会校验 MDL 或模型版本，服务令牌可访问全部已注册执行源。
+服务令牌代表受信任的宿主后端，宿主负责最终用户身份、工作空间与数据源授权，以及查询结果的行列权限。关闭 Studio 时，或 Studio 模式下开启 `WREN_LEGACY_EXECUTE_ENABLED` 时，旧 `/execute` 接口不会校验 MDL 或模型版本，服务令牌可访问已注册的执行源。Studio 模式的默认执行入口 `/query` 始终校验绑定与发布版本。
 
 规划与执行均限制为只读查询，并实施请求大小、并发与超时限制。数据库执行仍应使用最小权限只读账号；业务应用需在服务端保管令牌并落实用户权限。
 
@@ -246,7 +247,7 @@ DataSemantic/
 │   └── static/             # Studio 静态资源与前端构建产物
 ├── frontend/               # React 界面与构建脚本
 ├── models/                 # MDL 发布清单与演示模型
-├── config/                 # 旧版非 Studio 数据源配置示例（Studio 模式不使用）
+├── config/                 # 旧版文件执行源配置示例（Studio 模式默认不使用）
 ├── scripts/                # 环境初始化与 HTTP 冒烟验证
 ├── tests/                  # 后端测试与数据库集成测试
 ├── docs/                   # 使用与部署指南

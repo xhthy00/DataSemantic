@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from unittest.mock import AsyncMock
 
@@ -447,3 +448,137 @@ def test_binding_capability_survives_restart(settings):
             if item["bundle_id"] == "education-demo-v1"
         )
         assert record["binding_id"] == capability
+
+
+def test_opt_in_legacy_execute_accepts_studio_and_file_sources(tmp_path, monkeypatch):
+    password_env = "LEGACY_EXECUTE_TEST_PASSWORD"
+    monkeypatch.setenv(password_env, "legacy-file-secret")
+    legacy_path = tmp_path / "execution-sources.json"
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "sources": [
+                    {
+                        "source_id": "legacy-pg",
+                        "dialect": "postgres",
+                        "host": "127.0.0.1",
+                        "port": 5432,
+                        "database": "legacy",
+                        "user": "legacy_reader",
+                        "password_env": password_env,
+                        "tls": "disable",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    settings = Settings(
+        service_token=TOKEN,
+        studio_enabled=True,
+        studio_password=PASSWORD,
+        studio_data_dir=tmp_path / "compat-studio",
+        execution_sources_path=legacy_path,
+        legacy_execute_enabled=True,
+    )
+    with TestClient(create_app(settings)) as client:
+        login(client)
+        mock_scanner(client)
+        source = add_source(client)
+        executor = AsyncMock(
+            return_value=(
+                {
+                    "columns": ["value"],
+                    "rows": [[1]],
+                    "row_count": 1,
+                    "truncated": False,
+                },
+                3,
+            )
+        )
+        client.app.state.executor.execute = executor
+
+        # Studio-managed sources remain callable through the old physical-SQL contract.
+        response = client.post(
+            "/internal/v1/execute",
+            headers=AUTH,
+            json={
+                "source_id": source["source_id"],
+                "physical_sql": "SELECT 1",
+                "max_rows": 10,
+            },
+        )
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["source_id"] == source["source_id"]
+        assert payload["dialect"] == "postgres"
+        assert payload["rows"] == [[1]] and payload["duration_ms"] == 3
+        connection, sql, max_rows, _, _ = executor.await_args.args
+        assert connection.database == "education"
+        assert connection.password.get_secret_value() == SOURCE["password"]
+        assert sql == "SELECT 1"
+        assert max_rows == 10
+
+        # A configured legacy file is used only as a fallback for /execute.
+        legacy = client.post(
+            "/internal/v1/execute",
+            headers=AUTH,
+            json={"source_id": "legacy-pg", "physical_sql": "SELECT 2"},
+        )
+        assert legacy.status_code == 200, legacy.text
+        assert legacy.json()["source_id"] == "legacy-pg"
+        connection = executor.await_args.args[0]
+        assert connection.database == "legacy"
+        assert connection.password.get_secret_value() == "legacy-file-secret"
+        # Legacy entries do not appear in Studio's managed-source list or bindings.
+        listed = client.get("/studio/api/execution-sources").json()["sources"]
+        assert [item["source_id"] for item in listed] == [source["source_id"]]
+
+        missing = client.post(
+            "/internal/v1/execute",
+            headers=AUTH,
+            json={"source_id": "missing", "physical_sql": "SELECT 3"},
+        )
+        assert missing.status_code == 404
+        assert missing.json()["error"]["code"] == "SOURCE_NOT_FOUND"
+        assert executor.await_count == 2
+
+
+def test_opt_in_legacy_execute_without_file_uses_studio_sources_only(tmp_path):
+    settings = Settings(
+        service_token=TOKEN,
+        studio_enabled=True,
+        studio_password=PASSWORD,
+        studio_data_dir=tmp_path / "compat-studio",
+        legacy_execute_enabled=True,
+    )
+    with TestClient(create_app(settings)) as client:
+        login(client)
+        mock_scanner(client)
+        source = add_source(client)
+        executor = AsyncMock(
+            return_value=(
+                {
+                    "columns": ["value"],
+                    "rows": [[1]],
+                    "row_count": 1,
+                    "truncated": False,
+                },
+                2,
+            )
+        )
+        client.app.state.executor.execute = executor
+        response = client.post(
+            "/internal/v1/execute",
+            headers=AUTH,
+            json={"source_id": source["source_id"], "physical_sql": "SELECT 1"},
+        )
+        assert response.status_code == 200, response.text
+        missing = client.post(
+            "/internal/v1/execute",
+            headers=AUTH,
+            json={"source_id": "missing", "physical_sql": "SELECT 1"},
+        )
+        assert missing.status_code == 404
+        assert missing.json()["error"]["code"] == "SOURCE_NOT_FOUND"
+        assert executor.await_count == 1

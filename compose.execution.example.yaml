@@ -1,12 +1,14 @@
-# LEGACY ONLY: this file-based registration is for deployments with Studio disabled.
-# With Studio enabled, manage execution sources in Studio's 「执行源管理」 UI;
-# Studio ignores WREN_EXECUTION_SOURCES_PATH and this override is not needed.
+# LEGACY EXECUTION: file-based sources for /execute.
+# Without Studio this works as before. With Studio enabled this override also
+# turns on WREN_LEGACY_EXECUTE_ENABLED for old /execute callers; Studio's own
+# 「执行源管理」 UI and /query bindings still use only Studio-managed sources.
 # Copy this file and change the paths and password environment variable as needed.
 # docker compose -f compose.yaml -f compose.execution.example.yaml up -d --build --wait
 services:
   wren-semantic:
     environment:
       WREN_EXECUTION_SOURCES_PATH: /config/execution-sources.json
+      WREN_LEGACY_EXECUTE_ENABLED: "true"
       EDUCATION_DB_PASSWORD: ${EDUCATION_DB_PASSWORD:?Set the read-only database password}
     volumes:
       - ./config/execution-sources.json:/config/execution-sources.json:ro

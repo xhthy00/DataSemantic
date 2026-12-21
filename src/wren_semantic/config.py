@@ -21,6 +21,10 @@ class Settings(BaseSettings):
     max_concurrent_executions: int = Field(default=3, ge=1, le=32)
     execution_max_result_bytes: int = Field(default=4_194_304, ge=4096, le=16_777_216)
     studio_enabled: bool = False
+    # Opt-in compatibility for old clients: allow /internal/v1/execute while
+    # Studio is enabled. Studio bindings and published-model governance remain
+    # mandatory for /internal/v1/query; only the legacy endpoint is affected.
+    legacy_execute_enabled: bool = False
     studio_password: SecretStr | None = None
     studio_data_dir: Path = Path(".state/studio")
     studio_cookie_secure: bool = False
